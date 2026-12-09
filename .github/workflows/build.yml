@@ -1,0 +1,101 @@
+name: Build Youssftv Android APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install Flutter stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install Youssftv launcher icon
+        run: |
+          mkdir -p android/app/src/main/res/mipmap-xxxhdpi
+          cp assets/salimtv_app_icon.png android/app/src/main/res/mipmap-xxxhdpi/salimtv_icon.png
+          test -s android/app/src/main/res/mipmap-xxxhdpi/salimtv_icon.png
+          test -s android/app/src/main/res/drawable-nodpi/tv_banner.png
+
+      - name: Add Maven Central mirror to Gradle plugin repositories
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          candidates = [Path('android/settings.gradle.kts'), Path('android/settings.gradle')]
+          settings = next((p for p in candidates if p.is_file()), None)
+          if settings is None:
+              raise SystemExit('Could not find generated Android settings.gradle file.')
+
+          text = settings.read_text()
+          marker = 'repositories {'
+          mirror = 'maven-central.storage-download.googleapis.com/maven2'
+          if marker not in text:
+              raise SystemExit(f'Could not find plugin repositories in {settings}.')
+          if mirror not in text:
+              if settings.name.endswith('.kts'):
+                  declaration = f'maven {{ url = uri("https://{mirror}") }}'
+              else:
+                  declaration = f'maven {{ url "https://{mirror}" }}'
+              text = text.replace(marker, f'{marker}\n        {declaration}', 1)
+              settings.write_text(text)
+          print(f'Configured Maven Central mirror in {settings}.')
+          PY
+
+      - name: Configure Android permissions and app label
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path('android/app/src/main/AndroidManifest.xml')
+          text = p.read_text()
+          if 'android.permission.INTERNET' not in text:
+              text = text.replace('<application', '    <uses-permission android:name="android.permission.INTERNET" />\n    <application', 1)
+          if 'android:usesCleartextTraffic=' not in text:
+              text = text.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
+          text = re.sub(r'android:label="[^"]*"', 'android:label="Youssftv"', text, count=1)
+          if 'android:icon=' not in text:
+              text = text.replace('<application', '<application android:icon="@mipmap/salimtv_icon"', 1)
+          else:
+              text = re.sub(r'android:icon="[^"]*"', 'android:icon="@mipmap/salimtv_icon"', text, count=1)
+          p.write_text(text)
+          PY
+
+      - name: Remove generated tests
+        run: rm -rf test
+
+      - name: Resolve packages
+        run: flutter pub get
+
+      - name: Build installable ARM64 APK
+        shell: bash
+        run: |
+          attempt=1
+          until flutter build apk --debug --target-platform android-arm64; do
+            if [ "$attempt" -ge 3 ]; then
+              echo "Build failed after $attempt attempts." >&2
+              exit 1
+            fi
+            delay=$((attempt * 30))
+            echo "Build failed; retrying in ${delay}s (attempt $((attempt + 1)) of 3)." >&2
+            sleep "$delay"
+            attempt=$((attempt + 1))
+          done
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: salimtv-phone-arm64-apk
+          path: build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
